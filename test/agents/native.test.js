@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { load, loadReceiverState, save, validateReceiverConfig } from '../src/local.js';
-import { NativeAgent } from '../src/native-agent.js';
+import { validateReceiverConfig } from '../../src/store/config.js';
+import { load, save } from '../../src/store/files.js';
+import { loadReceiverState } from '../../src/store/state.js';
+import { NativeAgent } from '../../src/agents/native.js';
 
 const session = '461c1323-3c27-46a1-95e5-b734cbe7c341';
 const nativeID = 'a7807b70-c8c9-47fc-805b-c2d5e77c4c61';

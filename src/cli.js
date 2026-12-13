@@ -3,39 +3,90 @@ import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
-import { Bot } from './bot.js';
-import { ILinkClient, login, validateAccount } from './ilink.js';
-import { accountDir, configPath, loadIfPresent, loadReceiverState, lock, privateDir, receiverLabels, receiverName, save, validateReceiverConfig } from './local.js';
-import { NativeAgent } from './native-agent.js';
-import { Pi } from './pi.js';
-import { discoverProjects, loadProjects } from './projects.js';
-import { showQR } from './qr.js';
-import { errorMessage, hasErrorCode } from './validation.js';
+import { NativeAgent } from './agents/native.js';
+import { Pi } from './agents/pi.js';
+import { Bot } from './bot/bot.js';
+import { discoverProjects, loadProjects } from './bot/projects.js';
+import { createFeishuClient, validateAppID, validateAppSecret, validateOpenID, verifyFeishuCredentials } from './channels/feishu.js';
+import { showQR } from './channels/qr.js';
+import { ILinkClient, login, validateAccount } from './channels/wechat.js';
+import { errorMessage, hasErrorCode } from './lib/validation.js';
+import { channelLabels, channelName, configPath, receiverLabels, receiverName, validateReceiverConfig } from './store/config.js';
+import { loadIfPresent, lock, privateDir, save } from './store/files.js';
+import { accountDir, loadReceiverState } from './store/state.js';
 
-/** @import { Account } from './ilink.js' */
-/** @import { ReceiverConfig } from './local.js' */
+/** @import { Account } from './channels/wechat.js' */
+/** @import { Transport } from './channels/transport.js' */
+/** @import { Channel, ReceiverConfig } from './store/config.js' */
 
 const usage = `用法：wechat-botagent [命令] [选项]
-  (无命令) 或 start [--qr-link]   首次扫码后自动启动；已有授权直接启动
-  init [--qr-link] [--workspace PATH] [--receiver pi|claude|codex] [--model MODEL]
+  (无命令) 或 start [--qr-link]   首次授权后自动启动；已有配置直接启动
+  init [--qr-link] [--channel wechat|feishu]
+       [--workspace PATH] [--receiver pi|claude|codex] [--model MODEL]
        [--pi PATH | --claude PATH | --codex PATH]
-                                 单独扫码或重新授权，不启动 Bot
+       [--app-id APP_ID --app-secret APP_SECRET [--owner OPEN_ID]]
+                                 单独授权微信，或写入飞书应用凭据，不启动 Bot
   run                            只启动已授权的 Bot
   check-config                   只检查本地配置
   help                           显示帮助
+飞书：init 时需 --channel feishu 和 App ID/App Secret；密钥也可用环境变量
+      FEISHU_APP_SECRET 提供。未指定 --owner 时，首条私聊消息的发送者会被绑定。
 配置：~/.wechat-botagent/config.json
---qr-link：只显示扫码链接，不渲染终端二维码`;
+--qr-link：只显示扫码链接，不渲染终端二维码（仅微信）`;
 
 const qrLinkOption = /** @type {const} */ ({ type: 'boolean' });
+const stringOption = /** @type {const} */ ({ type: 'string' });
+
+/** @param {string} question @param {AbortSignal} [signal] */
+async function prompt(question, signal) {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(question, { signal })).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Persist Feishu app credentials (and an optional owner) after verifying them.
+ * @param {string} path @param {Record<string, unknown>} cfg
+ * @param {{ channel?: string, 'app-id'?: string, 'app-secret'?: string, owner?: string }} values
+ * @param {AbortSignal} signal
+ */
+async function initFeishu(path, cfg, values, signal) {
+  const appID = validateAppID(values['app-id'] ?? cfg.feishu_app_id);
+  /** @type {unknown} */
+  let secret = values['app-secret'] ?? process.env.FEISHU_APP_SECRET ?? cfg.feishu_app_secret;
+  if (secret === undefined) secret = await prompt('请输入飞书应用 App Secret（输入内容会显示在终端）：', signal);
+  const appSecret = validateAppSecret(secret);
+  const providedOwner = values.owner ?? cfg.feishu_owner_id;
+  const ownerID = providedOwner === undefined || providedOwner === '' ? '' : validateOpenID(providedOwner);
+  cfg.feishu_app_id = appID;
+  cfg.feishu_app_secret = appSecret;
+  if (ownerID) cfg.feishu_owner_id = ownerID;
+  else delete cfg.feishu_owner_id;
+  signal.throwIfAborted();
+  const bot = await verifyFeishuCredentials(appID, appSecret);
+  signal.throwIfAborted();
+  await save(path, cfg);
+  console.log(`飞书应用 ${appID} 验证通过（机器人「${bot.name}」），配置已保存至 ${path}。`);
+  console.log(ownerID
+    ? '再次运行 wechat-botagent 即可启动。'
+    : '尚未绑定飞书用户：启动后用你的飞书账号私聊机器人，首条消息的发送者会被绑定为 owner。');
+  return cfg;
+}
 
 /** @param {string} root @param {string[]} args @param {AbortSignal} signal */
 async function init(root, args, signal) {
   const { values } = parseArgs({ args, options: {
-    workspace: { type: 'string' }, receiver: { type: 'string' }, model: { type: 'string' },
-    pi: { type: 'string' }, claude: { type: 'string' }, codex: { type: 'string' }, 'qr-link': qrLinkOption,
+    workspace: stringOption, receiver: stringOption, model: stringOption,
+    pi: stringOption, claude: stringOption, codex: stringOption, 'qr-link': qrLinkOption,
+    channel: stringOption, 'app-id': stringOption, 'app-secret': stringOption, owner: stringOption,
   } });
   const path = configPath(root);
   const cfg = await loadIfPresent(path) ?? {};
+  const channel = channelName(values.channel ?? cfg.channel);
+  cfg.channel = channel;
   const receiver = receiverName(values.receiver ?? cfg.receiver);
   if (values.receiver !== undefined) cfg.receiver = receiver;
   if ('workspace' in values) cfg.workspace = values.workspace;
@@ -55,6 +106,7 @@ async function init(root, args, signal) {
   }
   cfg.read_tools ??= false;
   await validateReceiverConfig(cfg);
+  if (channel === 'feishu') return initFeishu(path, cfg, values, signal);
 
   const deadline = AbortSignal.timeout(5 * 60_000);
   const loginSignal = AbortSignal.any([signal, deadline]);
@@ -77,21 +129,77 @@ async function init(root, args, signal) {
   return cfg;
 }
 
-/** @param {string} root @param {Account} account @param {ReceiverConfig} config @param {AbortSignal} signal */
-async function run(root, account, config, signal) {
-  const { receiver, model } = config;
-  const transport = new ILinkClient(account);
+/** @param {string} root @param {string} accountID @param {string} ownerID */
+async function prepareAccountDir(root, accountID, ownerID) {
   await privateDir(join(root, 'accounts'));
-  const dir = accountDir(root, account);
+  const dir = accountDir(root, accountID, ownerID);
   await privateDir(dir);
+  return dir;
+}
+
+/**
+ * Run the Bot on a connected transport with the shared session/Thread state.
+ * @param {{ root: string, dir: string, config: ReceiverConfig, transport: Transport, ownerID: string,
+ *   channel: Channel, signal: AbortSignal, hint: string }} options
+ */
+async function serve({ root, dir, config, transport, ownerID, channel, signal, hint }) {
+  const { receiver, model } = config;
   const sessionDir = join(dir, `${receiver}-sessions`);
   await privateDir(sessionDir);
   const { state, saveState } = await loadReceiverState(join(dir, 'state.json'), receiver);
   const agent = receiver === 'pi' ? new Pi({ ...config, sessionDir }) : new NativeAgent({ ...config, receiver, sessionDir });
-  const bot = new Bot({ ownerID: account.owner_id, agentName: receiverLabels[receiver], model, transport, agent,
+  const bot = new Bot({ ownerID, channel: channelLabels[channel], agentName: receiverLabels[receiver], model, transport, agent,
     projects: () => loadProjects(configPath(root)), save: saveState });
-  console.log('开始轮询微信私聊；可在微信发送 /status，按 Ctrl-C 停止。');
+  console.log(hint);
   await bot.run(state, signal);
+}
+
+/** @param {string} root @param {Record<string, unknown>} cfg @param {ReceiverConfig} config @param {AbortSignal} signal */
+async function runFeishu(root, cfg, config, signal) {
+  const appID = validateAppID(cfg.feishu_app_id);
+  const appSecret = validateAppSecret(cfg.feishu_app_secret);
+  const client = await createFeishuClient({ appID, appSecret });
+  try {
+    await client.connect(signal);
+    let ownerID = cfg.feishu_owner_id === undefined ? '' : validateOpenID(cfg.feishu_owner_id);
+    if (ownerID) {
+      console.log(`飞书长连接已建立，已绑定用户 ${ownerID}。`);
+    } else {
+      console.log('飞书长连接已建立。请用你的飞书账号私聊机器人，首条消息的发送者会被绑定为 owner。');
+      ownerID = await client.waitForSender(signal);
+      cfg.feishu_owner_id = ownerID;
+      await save(configPath(root), cfg);
+      console.log(`已绑定飞书用户 ${ownerID}。`);
+    }
+    const dir = await prepareAccountDir(root, appID, ownerID);
+    await serve({ root, dir, config, transport: client, ownerID, channel: 'feishu',
+      signal, hint: '开始接收飞书私聊；可在飞书发送 /status，按 Ctrl-C 停止。' });
+  } finally {
+    await client.close();
+  }
+}
+
+/** @param {string} root @param {Record<string, unknown>} cfg @param {AbortSignal} signal */
+async function run(root, cfg, signal) {
+  const config = await validateReceiverConfig(cfg);
+  if (channelName(cfg.channel) === 'feishu') return runFeishu(root, cfg, config, signal);
+  const account = /** @type {Account} */ (cfg.account);
+  const dir = await prepareAccountDir(root, account.bot_id, account.owner_id);
+  await serve({ root, dir, config, transport: new ILinkClient(account), ownerID: account.owner_id, channel: 'wechat',
+    signal, hint: '开始轮询微信私聊；可在微信发送 /status，按 Ctrl-C 停止。' });
+}
+
+/** @param {Record<string, unknown>} cfg @param {AbortSignal} signal */
+async function checkConfig(cfg, signal) {
+  await validateReceiverConfig(cfg);
+  const channel = channelName(cfg.channel);
+  if (channel === 'feishu') {
+    const bot = await verifyFeishuCredentials(validateAppID(cfg.feishu_app_id), validateAppSecret(cfg.feishu_app_secret));
+    signal.throwIfAborted();
+    return `本地配置检查通过（飞书应用「${bot.name}」；未连接长连接或模型）。`;
+  }
+  validateAccount(cfg.account);
+  return '本地配置检查通过（未连接微信或模型）。';
 }
 
 /** @param {string[]} args @param {AbortController} controller */
@@ -114,19 +222,15 @@ async function main(args, controller) {
     signal.throwIfAborted();
     if (command === 'init') {
       await init(root, options, signal);
-      console.log('再次运行 wechat-botagent 即可启动。');
       return;
     }
     let cfg = await loadIfPresent(configPath(root));
     if (!cfg && command === 'start') cfg = await init(root, options, signal);
-    if (!cfg) throw new Error('尚未配置微信账号，请直接运行 wechat-botagent 完成授权并启动');
-    const { account } = cfg;
-    validateAccount(account);
-    const config = await validateReceiverConfig(cfg);
+    if (!cfg) throw new Error('尚未配置聊天账号，请直接运行 wechat-botagent 完成授权并启动');
     if (command === 'check-config') {
       await discoverProjects(configPath(root), cfg);
-      console.log('本地配置检查通过（未连接微信或模型）。');
-    } else await run(root, account, config, signal);
+      console.log(await checkConfig(cfg, signal));
+    } else await run(root, cfg, signal);
   } finally {
     try {
       await release?.();

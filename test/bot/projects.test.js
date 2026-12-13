@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configPath, save } from '../src/local.js';
-import { loadProjects } from '../src/projects.js';
+import { configPath } from '../../src/store/config.js';
+import { save } from '../../src/store/files.js';
+import { loadProjects } from '../../src/bot/projects.js';
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'wechat-projects-'));

@@ -1,12 +1,14 @@
 {
   "name": "wechat-botagent",
-  "version": "0.2.0",
-  "description": "Bridge personal WeChat iLink private chats to local Pi, Claude Code, or Codex",
+  "version": "0.3.0",
+  "description": "Bridge personal WeChat or Feishu private chats to local Pi, Claude Code, or Codex",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/brandonxiang/wechat-botagent.git"
   },
-  "files": ["src/"],
+  "files": [
+    "src/"
+  ],
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public"
@@ -26,6 +28,7 @@
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.77.0",
     "proper-lockfile": "4.1.2",
     "qrcode-terminal": "0.12.0"
   },

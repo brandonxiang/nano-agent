@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { accountDir, configPath, load, privateDir, save } from '../src/local.js';
+import { configPath } from '../src/store/config.js';
+import { load, privateDir, save } from '../src/store/files.js';
+import { accountDir } from '../src/store/state.js';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -87,10 +89,37 @@ globalThis.fetch = async (url, request) => {
     assert.match(err.stderr, /微信登录已失效/);
     return true;
   });
-  const dir = accountDir(root, account);
+  const dir = accountDir(root, account.bot_id, account.owner_id);
   const state = await load(join(dir, 'state.json'));
   assert.equal(state.cursor, 'next');
   assert.equal(state.session, undefined);
   const binding = await load(join(dir, 'claude-sessions', `${state.receivers.claude.session}.json`));
   assert.equal(binding.id, id);
+});
+
+test('Feishu init validates credentials offline and never echoes the secret', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'feishu-botagent-init-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await symlink(process.execPath, join(home, 'pi'));
+  const env = { ...process.env, HOME: home, PATH: `${home}${delimiter}${process.env.PATH ?? ''}` };
+  const secret = 'abcdefgh12345678abcdefgh12345678';
+  const run = (...args) => exec(process.execPath, [cli, 'init', ...args], { env, timeout: 5000 });
+
+  await assert.rejects(run('--channel', 'feishu', '--app-id', 'not-an-app', '--app-secret', secret), err => {
+    assert.equal(err.code, 1);
+    assert.match(err.stderr, /App ID/);
+    assert.doesNotMatch(err.stdout + err.stderr, new RegExp(secret));
+    return true;
+  });
+  await assert.rejects(run('--channel', 'feishu', '--app-id', 'cli_a1b2c3d4e5f6g7h8', '--app-secret', 'short'), err => {
+    assert.match(err.stderr, /App Secret/);
+    assert.doesNotMatch(err.stdout + err.stderr, /short/);
+    return true;
+  });
+  await assert.rejects(run('--channel', 'feishu', '--app-id', 'cli_a1b2c3d4e5f6g7h8', '--app-secret', secret, '--owner', 'owner'), err => {
+    assert.match(err.stderr, /用户 ID/);
+    assert.doesNotMatch(err.stdout + err.stderr, new RegExp(secret));
+    return true;
+  });
+  assert.equal(await load(configPath(join(home, '.wechat-botagent'))).catch(() => undefined), undefined);
 });

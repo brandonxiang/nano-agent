@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ILinkClient, login, messageKey, SessionExpired, validateURL } from '../src/ilink.js';
+import { ILinkClient, login, toMessage, validateURL } from '../../src/channels/wechat.js';
+import { SessionExpired } from '../../src/channels/transport.js';
 
 const base = 'https://ilinkai.weixin.qq.com';
 const account = { token: 'test-token', bot_id: 'bot', owner_id: 'owner', base_url: base };
@@ -20,7 +21,7 @@ test('poll and reply preserve routing and uint64 message IDs', async () => {
     if (calls === 1) {
       assert.equal(url.pathname, '/ilink/bot/getupdates');
       assert.equal(body.get_updates_buf, 'previous');
-      return new Response('{"get_updates_buf":"next","msgs":[{"message_id":18446744073709551615,"from_user_id":"owner","context_token":"context"}]}');
+      return new Response('{"get_updates_buf":"next","msgs":[{"message_id":18446744073709551615,"from_user_id":"owner","context_token":"context","message_type":1,"item_list":[{"type":1,"text_item":{"text":"你好"}}]}]}');
     }
     assert.equal(url.pathname, '/ilink/bot/sendmessage');
     assert.equal(body.msg.to_user_id, 'owner');
@@ -30,9 +31,11 @@ test('poll and reply preserve routing and uint64 message IDs', async () => {
     return Response.json({ ret: 0 });
   });
   const result = await client.poll('previous', 100, signal());
-  assert.equal(result.get_updates_buf, 'next');
-  assert.equal(messageKey(result.msgs[0]), 'message:18446744073709551615');
-  await client.reply(result.msgs[0], '你好', signal());
+  assert.equal(result.cursor, 'next');
+  assert.equal(result.messages?.[0].id, 'message:18446744073709551615');
+  assert.equal(result.messages?.[0].senderID, 'owner');
+  assert.equal(result.messages?.[0].text, '你好');
+  await client.reply(result.messages?.[0] ?? assert.fail('missing message'), '你好', signal());
   assert.equal(calls, 2);
 });
 
@@ -80,4 +83,20 @@ test('login refuses an untrusted region host before following it', async () => {
     assert.equal(url.origin, base);
     return Response.json({ status: 'scaned_but_redirect', redirect_host: 'example.com' });
   } }), /weixin\.qq\.com/);
+});
+
+test('normalization drops group chats and non-text items before the Bot sees them', () => {
+  const text = { type: 1, text_item: { text: ' 你好 ' } };
+  const raw = { message_id: '42', from_user_id: 'owner', context_token: 'route', message_type: 1, item_list: [text] };
+  const normalized = toMessage(raw);
+  assert.equal(normalized?.id, 'message:42');
+  assert.equal(normalized?.senderID, 'owner');
+  assert.equal(normalized?.text, '你好');
+  assert.equal(normalized?.raw, raw);
+  assert.equal(toMessage({ ...raw, group_id: 'group' }), undefined);
+  assert.equal(toMessage({ ...raw, message_type: 2 }), undefined);
+  assert.equal(toMessage({ ...raw, context_token: '' }), undefined);
+  assert.equal(toMessage({ ...raw, item_list: [{ type: 2 }] }), undefined);
+  assert.equal(toMessage({ ...raw, from_user_id: undefined }), undefined);
+  assert.equal(toMessage(null), undefined);
 });

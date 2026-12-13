@@ -1,26 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Bot, splitText } from '../src/bot.js';
-import { SessionExpired } from '../src/ilink.js';
-import { validateState } from '../src/local.js';
+import { Bot, splitText } from '../../src/bot/bot.js';
+import { SessionExpired } from '../../src/channels/transport.js';
+import { validateState } from '../../src/store/state.js';
 
 const signal = () => new AbortController().signal;
-const incoming = (from, group, id, text) => ({
-  from_user_id: from, group_id: group, client_id: id, context_token: 'route', message_type: 1,
-  item_list: [{ type: 1, text_item: { text } }],
-});
+const incoming = (senderID, id, text) => ({ id: id ? `message:${id}` : '', senderID, text, raw: { context_token: 'route' } });
 
 test('owner-only text routing, /new, persisted dedup and cursor', async () => {
   const prompts = [], replies = [];
   let saved;
-  const bot = new Bot({ ownerID: 'owner', transport: { reply: async (msg, text) => replies.push([msg.from_user_id, msg.context_token, text]) },
+  const bot = new Bot({ ownerID: 'owner', transport: { reply: async (msg, text) => replies.push([msg.senderID, msg.raw.context_token, text]) },
     agent: { run: async (session, text) => { prompts.push([session, text]); return 'reply'; } },
     save: async state => { saved = structuredClone(state); },
   });
-  const updates = { get_updates_buf: 'next', msgs: [null,
-    incoming('other', '', 'reject1', 'do not send'), incoming('owner', 'group', 'reject2', 'do not send'),
-    incoming('owner', '', 'a', 'prompt one'), incoming('owner', '', 'a', 'duplicate'),
-    incoming('owner', '', 'b', '/new'), incoming('owner', '', 'c', 'prompt two'),
+  const updates = { cursor: 'next', messages: [null,
+    incoming('other', 'reject1', 'do not send'),
+    incoming('owner', 'a', 'prompt one'), incoming('owner', 'a', 'duplicate'),
+    incoming('owner', 'b', '/new'), incoming('owner', 'c', 'prompt two'),
   ] };
   await bot.handle({ session: 'original', cursor: '', recent: [] }, updates, signal());
   assert.equal(prompts.length, 2);
@@ -42,7 +39,7 @@ test('poll loop passes the persisted cursor and stops on expired login', async (
     async poll(cursor) {
       cursors.push(cursor);
       if (cursors.length > 1) throw new SessionExpired();
-      return { get_updates_buf: 'new-cursor', msgs: [incoming('owner', '', 'a', '/status')] };
+      return { cursor: 'new-cursor', messages: [incoming('owner', 'a', '/status')] };
     },
     async reply(msg, text) { replies.push(text); },
   }, save: async () => {} });
@@ -61,10 +58,10 @@ test('project commands are owner-only, persist selection, and route Pi to the se
     save: async state => { saved = structuredClone(state); },
   };
   let bot = new Bot(options);
-  await bot.handle(validateState({}), { msgs: [
-    incoming('other', '', '1', '/project-list'), incoming('owner', 'group', '2', '/new 1'),
-    incoming('owner', '', '3', '/project-list'), incoming('owner', '', '4', '/new 2'),
-    incoming('owner', '', '5', '/new /private/unregistered'),
+  await bot.handle(validateState({}), { messages: [
+    incoming('other', '1', '/project-list'),
+    incoming('owner', '3', '/project-list'), incoming('owner', '4', '/new 2'),
+    incoming('owner', '5', '/new /private/unregistered'),
   ] }, signal());
   assert.equal(scans, 3);
   assert.equal(replies.length, 3);
@@ -78,14 +75,14 @@ test('project commands are owner-only, persist selection, and route Pi to the se
   bot = new Bot(options);
   const restored = validateState(saved);
   const session = restored.session;
-  await bot.handle(restored, { msgs: [incoming('owner', '', '6', 'continue'), incoming('owner', '', '7', '/new')] }, signal());
+  await bot.handle(restored, { messages: [incoming('owner', '6', 'continue'), incoming('owner', '7', '/new')] }, signal());
   assert.deepEqual(prompts[0], { session, text: 'continue', workspace: '/private/beta' });
   assert.notEqual(saved.session, session);
   assert.equal(saved.workspace, '/private/beta');
 
   projects = [projects[0]];
-  await bot.handle(restored, { msgs: [incoming('owner', '', '8', 'blocked'), incoming('owner', '', '9', '/new alpha'),
-    incoming('owner', '', '10', '/new --default'), incoming('owner', '', '11', 'default prompt')] }, signal());
+  await bot.handle(restored, { messages: [incoming('owner', '8', 'blocked'), incoming('owner', '9', '/new alpha'),
+    incoming('owner', '10', '/new --default'), incoming('owner', '11', 'default prompt')] }, signal());
   assert.match(replies[5], /当前项目已不在列表中/);
   assert.match(replies[6], /alpha/);
   assert.equal(prompts.length, 2);
@@ -116,10 +113,9 @@ test('switches between existing Threads and restores each session and workspace 
     save: async state => { saved = JSON.parse(JSON.stringify(state)); },
   };
   const legacy = validateState({ session: original, cursor: 'cursor' });
-  await new Bot(options).handle(legacy, { msgs: [
-    incoming('owner', '', '1', '/new alpha'), incoming('other', '', '2', '/thread 1'),
-    incoming('owner', 'group', '3', '/thread 1'), incoming('owner', '', '4', '/thread'),
-    incoming('owner', '', '5', '/thread 999'), incoming('owner', '', '6', 'project prompt'),
+  await new Bot(options).handle(legacy, { messages: [
+    incoming('owner', '1', '/new alpha'), incoming('other', '2', '/thread 1'), incoming('owner', '4', '/thread'),
+    incoming('owner', '5', '/thread 999'), incoming('owner', '6', 'project prompt'),
   ] }, signal());
   const second = saved.session;
   assert.notEqual(second, original);
@@ -129,10 +125,10 @@ test('switches between existing Threads and restores each session and workspace 
   assert.match(replies[2][0], /未找到/);
   assert.deepEqual(prompts[0], [second, 'project prompt', workspace]);
 
-  await new Bot(options).handle(validateState(saved), { msgs: [
-    incoming('owner', '', '7', '/thread 1'), incoming('owner', '', '8', 'resume default'),
-    incoming('owner', '', '9', '/thread 2'), incoming('owner', '', '10', 'resume project'),
-    incoming('owner', '', '11', '/status'),
+  await new Bot(options).handle(validateState(saved), { messages: [
+    incoming('owner', '7', '/thread 1'), incoming('owner', '8', 'resume default'),
+    incoming('owner', '9', '/thread 2'), incoming('owner', '10', 'resume project'),
+    incoming('owner', '11', '/status'),
   ] }, signal());
   assert.deepEqual(prompts.slice(1), [[original, 'resume default', undefined], [second, 'resume project', workspace]]);
   assert.deepEqual(replies[4], ['已切换到 Thread 1。', original]);
@@ -156,9 +152,9 @@ test('renames only the active Thread, saves before replying, and keeps its sessi
     transport: { reply: async (_, text) => replies.push([text, saved?.threads[0].name]) },
   };
   const bot = new Bot(options);
-  await bot.handle(state, { msgs: [
-    incoming('other', '', '', '/thread rename ignored'), incoming('owner', 'group', '', '/thread rename ignored'),
-    incoming('owner', '', '', '/thread rename 登录问题 排查'),
+  await bot.handle(state, { messages: [
+    incoming('other', '', '/thread rename ignored'),
+    incoming('owner', '', '/thread rename 登录问题 排查'),
   ] }, signal());
   assert.deepEqual(replies, [['Thread 1 已命名为「登录问题 排查」。', '登录问题 排查']]);
   assert.deepEqual(saved.threads, [{ session, workspace, name: '登录问题 排查' }]);

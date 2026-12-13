@@ -7,8 +7,10 @@ import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accountDir, configPath, load, lock, privateDir, save, validateState } from '../src/local.js';
-import { Pi } from '../src/pi.js';
+import { configPath } from '../../src/store/config.js';
+import { load, lock, privateDir, save } from '../../src/store/files.js';
+import { accountDir, validateState } from '../../src/store/state.js';
+import { Pi } from '../../src/agents/pi.js';
 
 const exec = promisify(execFile);
 async function temp(t) {
@@ -26,7 +28,7 @@ test('Go config and state remain compatible; check-config does not use the netwo
   await save(configPath(root), cfg);
   assert.equal((await lstat(configPath(root))).mode & 0o777, 0o600);
   assert.deepEqual(await load(configPath(root)), cfg);
-  assert.equal(accountDir(root, account), join(root, 'accounts', createHash('sha256').update('test-bot\u0000test-owner').digest('hex')));
+  assert.equal(accountDir(root, account.bot_id, account.owner_id), join(root, 'accounts', createHash('sha256').update('test-bot\u0000test-owner').digest('hex')));
   assert.deepEqual(validateState({ cursor: 'cursor', session: '461c1323-3c27-46a1-95e5-b734cbe7c341', recent: null }), {
     cursor: 'cursor', session: '461c1323-3c27-46a1-95e5-b734cbe7c341', recent: [],
   });
@@ -36,7 +38,7 @@ test('Go config and state remain compatible; check-config does not use the netwo
   const fileLink = join(root, 'alias.json');
   await symlink(configPath(root), fileLink);
   await assert.rejects(load(fileLink), { code: 'ELOOP' });
-  const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+  const cli = fileURLToPath(new URL('../../src/cli.js', import.meta.url));
   const { stdout } = await exec(process.execPath, [cli, 'check-config'], { env: { ...process.env, HOME: home }, timeout: 3000 });
   assert.match(stdout, /本地配置检查通过/);
   assert.doesNotMatch(stdout, /test-token/);

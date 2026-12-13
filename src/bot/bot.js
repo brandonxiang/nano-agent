@@ -1,19 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { messageKey, messageText, SessionExpired } from './ilink.js';
-import { isThreadName, THREAD_NAME_MAX_LENGTH } from './local.js';
-import { errorMessage } from './validation.js';
+import { SessionExpired } from '../channels/transport.js';
+import { errorMessage } from '../lib/validation.js';
+import { isThreadName, THREAD_NAME_MAX_LENGTH } from '../store/state.js';
 
-/** @import { ILinkClient, Updates } from './ilink.js' */
-/** @import { BotState, Thread } from './local.js' */
-/** @import { Pi } from './pi.js' */
+/** @import { Transport, Updates } from '../channels/transport.js' */
+/** @import { BotState, Thread } from '../store/state.js' */
+/** @import { Pi } from '../agents/pi.js' */
 /** @import { Project } from './projects.js' */
 /**
  * @typedef {object} BotOptions
  * @property {string} ownerID
  * @property {string} [agentName]
  * @property {string} [model]
- * @property {Pick<ILinkClient, 'poll' | 'reply'>} transport
+ * @property {string} [channel] Human-readable platform name shown in replies and logs.
+ * @property {Transport} transport
  * @property {Pick<Pi, 'run'>} agent
  * @property {() => Promise<Project[]>} [projects]
  * @property {(state: BotState) => Promise<void>} save
@@ -79,10 +80,11 @@ function renameThread(state, name) {
 
 export class Bot {
   /** @param {BotOptions} options */
-  constructor({ ownerID, agentName = 'Pi', model, transport, agent, projects = async () => [], save, log = console.error }) {
+  constructor({ ownerID, agentName = 'Pi', model, channel = '微信', transport, agent, projects = async () => [], save, log = console.error }) {
     this.ownerID = ownerID;
     this.agentName = agentName;
     this.model = model;
+    this.channel = channel;
     this.transport = transport;
     this.agent = agent;
     this.projects = projects;
@@ -107,33 +109,32 @@ export class Bot {
         signal.throwIfAborted();
         if (err instanceof SessionExpired) throw err;
         if (!(err instanceof Error) || err.name !== 'TimeoutError') {
-          this.log(`微信收件失败，${backoff / 1000} 秒后继续：${errorMessage(err)}`);
+          this.log(`${this.channel}收件失败，${backoff / 1000} 秒后继续：${errorMessage(err)}`);
           await sleep(backoff, undefined, { signal });
           backoff = Math.min(backoff * 2, 30_000);
           continue;
         }
       }
       backoff = 1000;
-      const nextTimeout = updates?.longpolling_timeout_ms;
+      const nextTimeout = updates?.timeout_ms;
       if (nextTimeout !== undefined && Number.isSafeInteger(nextTimeout) && nextTimeout > 0) {
         timeout = Math.min(Math.max(nextTimeout, 1000), 65_000) + 5000;
       }
       if (updates) await this.handle(state, updates, signal);
-      if (!updates?.msgs?.length && Date.now() - start < 500) await sleep(500, undefined, { signal });
+      if (!updates?.messages?.length && Date.now() - start < 500) await sleep(500, undefined, { signal });
     }
     signal.throwIfAborted();
   }
 
   /** @param {BotState} state @param {Updates} updates @param {AbortSignal} signal */
   async handle(state, updates, signal) {
-    for (const msg of updates.msgs ?? []) {
+    for (const msg of updates.messages ?? []) {
       signal.throwIfAborted();
-      if (!this.ownerID || msg?.from_user_id !== this.ownerID || (msg.group_id != null && msg.group_id !== '') ||
-          msg.message_type !== 1 || typeof msg.context_token !== 'string' || !msg.context_token) continue;
-      const text = messageText(msg);
+      // Transports already filtered chat types; the Bot only trusts its owner.
+      if (!this.ownerID || msg?.senderID !== this.ownerID) continue;
+      const text = msg.text;
       if (!text) continue;
-      const key = messageKey(msg);
-      const digest = key && createHash('sha256').update(key).digest('hex');
+      const digest = msg.id ? createHash('sha256').update(msg.id).digest('hex') : '';
       if (digest && state.recent.includes(digest)) continue;
       const priorSession = state.session;
       const priorThreads = state.threads;
@@ -152,7 +153,7 @@ export class Bot {
         } catch (err) {
           signal.throwIfAborted();
           if (err instanceof SessionExpired) throw err;
-          this.log(`微信回复失败，跳过剩余分段以避免重复发送：${errorMessage(err)}`);
+          this.log(`${this.channel}回复失败，跳过剩余分段以避免重复发送：${errorMessage(err)}`);
           break;
         }
       }
@@ -162,8 +163,8 @@ export class Bot {
       }
     }
     signal.throwIfAborted();
-    if (typeof updates.get_updates_buf === 'string' && state.cursor !== updates.get_updates_buf) {
-      state.cursor = updates.get_updates_buf;
+    if (typeof updates.cursor === 'string' && state.cursor !== updates.cursor) {
+      state.cursor = updates.cursor;
       await this.save(state);
     }
   }
@@ -204,7 +205,7 @@ export class Bot {
     if (text === '/help') return `/status 查看状态\n/project-list 查看已登记项目\n/new [项目名、编号或 --default] 开始新会话\n/thread [编号] 查看或切换会话\n/thread rename <名称> 重命名当前会话\n/help 查看命令\n其他文本交给本机 ${this.agentName}。`;
     if (text === '/status') {
       const current = listThreads(state).findIndex(thread => thread.session === state.session) + 1;
-      return `微信已连接\nAgent：${this.agentName}\n模型：${this.model || `${this.agentName} 默认模型`}${current ? `\nThread：${current}` : ''}`;
+      return `${this.channel}已连接\nAgent：${this.agentName}\n模型：${this.model || `${this.agentName} 默认模型`}${current ? `\nThread：${current}` : ''}`;
     }
     if (command === '/thread') {
       if (target === 'rename') return renameThread(state, text.trim().replace(/^\/thread\s+rename/u, '').trim());

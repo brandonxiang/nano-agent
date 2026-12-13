@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { systemPrompt } from './agent-prompt.js';
-import { isSessionID, loadIfPresent, receiverLabels, save } from './local.js';
-import { isRecord } from './validation.js';
+import { isRecord } from '../lib/validation.js';
+import { receiverLabels } from '../store/config.js';
+import { loadIfPresent, save } from '../store/files.js';
+import { isSessionID } from '../store/state.js';
+import { systemPrompt } from './prompt.js';
 
-/** @import { ReceiverConfig } from './local.js' */
+/** @import { ReceiverConfig } from '../store/config.js' */
 
 const maxOutput = 8 * 1024 * 1024;
 const codexDisabled = ['shell_tool', 'unified_exec', 'shell_snapshot', 'hooks', 'plugins', 'apps',

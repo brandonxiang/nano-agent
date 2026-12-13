@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { systemPrompt } from './agent-prompt.js';
-import { isRecord } from './validation.js';
+import { systemPrompt } from './prompt.js';
+import { isRecord } from '../lib/validation.js';
 
-/** @import { PiConfig } from './local.js' */
+/** @import { PiConfig } from '../store/config.js' */
 const maxEventLength = 8 * 1024 * 1024;
 
 /** @param {unknown} detail */

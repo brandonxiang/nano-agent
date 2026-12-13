@@ -1,8 +1,8 @@
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { load } from './local.js';
-import { hasErrorCode, isRecord } from './validation.js';
+import { load } from '../store/files.js';
+import { hasErrorCode, isRecord } from '../lib/validation.js';
 
 /** @typedef {{ name: string, path: string }} Project */
 

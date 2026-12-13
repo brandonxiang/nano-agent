@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { showQR } from '../src/qr.js';
+import { showQR } from '../../src/channels/qr.js';
 
 const link = 'https://liteapp.weixin.qq.com/q/example?data=%2F%2B%3D';
 

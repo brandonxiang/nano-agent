@@ -1,20 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { isRecord } from './validation.js';
+import { isRecord } from '../lib/validation.js';
+import { SessionExpired } from './transport.js';
 
+/** @import { Message, Updates } from './transport.js' */
 /** @typedef {{ token: string, bot_id: string, owner_id: string, base_url: string }} Account */
 /** @typedef {Record<string, unknown>} WeChatMessage */
-/** @typedef {{ msgs?: WeChatMessage[], get_updates_buf?: string, longpolling_timeout_ms?: number }} Updates */
 /** @typedef {{ body?: object, query?: Record<string, string>, signal?: AbortSignal, timeout?: number, fetchImpl: typeof fetch }} RequestOptions */
 /** @typedef {{ display: (content: string) => void | Promise<void>, verify: (signal?: AbortSignal) => string | Promise<string>, signal?: AbortSignal, fetchImpl?: typeof fetch }} LoginOptions */
 
 const defaultURL = 'https://ilinkai.weixin.qq.com';
 const protocol = { channel_version: '2.4.10', bot_agent: 'wechat-botagent/0.2.0' };
 const maxResponseBytes = 8 * 1024 * 1024;
-
-export class SessionExpired extends Error {
-  constructor() { super('微信登录已失效，请重新运行 init'); }
-}
 
 /** @param {unknown} raw */
 export function validateURL(raw) {
@@ -37,7 +34,7 @@ export function validateAccount(a) {
 /** @param {Record<string, unknown>} body */
 function checkResult(body) {
   const { ret = 0, errcode = 0 } = body;
-  if (ret === -14 || errcode === -14) throw new SessionExpired();
+  if (ret === -14 || errcode === -14) throw new SessionExpired('微信登录已失效，请重新运行 init');
   if (!Number.isInteger(ret) || !Number.isInteger(errcode)) throw new Error('微信响应无效');
   if (ret !== 0 || errcode !== 0) throw new Error(`微信 API 返回 ret=${ret} errcode=${errcode}`);
   return body;
@@ -94,7 +91,7 @@ async function call(base, token, endpoint, { body, query, signal, timeout = 15_0
   }
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => {});
-    if (token && (response.status === 401 || response.status === 403)) throw new SessionExpired();
+    if (token && (response.status === 401 || response.status === 403)) throw new SessionExpired('微信登录已失效，请重新运行 init');
     throw new Error(`${endpoint}: 微信 HTTP ${response.status}`);
   }
   let json;
@@ -130,22 +127,24 @@ export class ILinkClient {
       throw new Error('getupdates: 微信响应无效');
     }
     return {
-      msgs: Array.isArray(updates.msgs) ? updates.msgs.filter(isRecord) : undefined,
-      get_updates_buf: updates.get_updates_buf ?? undefined,
-      longpolling_timeout_ms: typeof updates.longpolling_timeout_ms === 'number' ? updates.longpolling_timeout_ms : undefined,
+      messages: Array.isArray(updates.msgs) ? updates.msgs.map(toMessage).filter(message => message !== undefined) : undefined,
+      cursor: updates.get_updates_buf ?? undefined,
+      timeout_ms: typeof updates.longpolling_timeout_ms === 'number' ? updates.longpolling_timeout_ms : undefined,
     };
   }
 
-  /** @param {WeChatMessage} msg @param {string} text @param {AbortSignal} [signal] */
-  async reply(msg, text, signal) {
-    if (typeof msg.from_user_id !== 'string' || !msg.from_user_id || typeof msg.context_token !== 'string' || !msg.context_token || msg.group_id || !text) {
+  /** @param {Message} message @param {string} text @param {AbortSignal} [signal] */
+  async reply(message, text, signal) {
+    const raw = message.raw;
+    if (!isRecord(raw) || typeof raw.from_user_id !== 'string' || !raw.from_user_id ||
+        typeof raw.context_token !== 'string' || !raw.context_token || raw.group_id || !text) {
       throw new Error('缺少私聊回复所需字段');
     }
     await call(this.#base, this.#token, 'sendmessage', {
       body: {
         base_info: protocol,
         msg: {
-          from_user_id: '', to_user_id: msg.from_user_id, context_token: msg.context_token,
+          from_user_id: '', to_user_id: raw.from_user_id, context_token: raw.context_token,
           client_id: `wechat-botagent-${randomUUID()}`, message_type: 2, message_state: 2,
           item_list: [{ type: 1, text_item: { text } }],
         },
@@ -217,4 +216,21 @@ export function messageKey(msg) {
   const id = msg.message_id;
   if (typeof id === 'string' && /^[0-9]{1,20}$/.test(id) && id !== '0' && BigInt(id) <= 18446744073709551615n) return `message:${id}`;
   return typeof msg.client_id === 'string' && msg.client_id ? `client:${msg.client_id}` : '';
+}
+
+/**
+ * Normalize a raw iLink message into the transport contract, dropping group
+ * chats, non-text items and messages without a reply route.
+ * @param {unknown} value @returns {Message | undefined}
+ */
+export function toMessage(value) {
+  if (!isRecord(value)) return undefined;
+  if (value.group_id != null && value.group_id !== '') return undefined;
+  if (value.message_type !== 1) return undefined;
+  const { from_user_id: senderID, context_token: contextToken } = value;
+  if (typeof senderID !== 'string' || !senderID) return undefined;
+  if (typeof contextToken !== 'string' || !contextToken) return undefined;
+  const text = messageText(value);
+  if (!text) return undefined;
+  return { id: messageKey(value), senderID, text, raw: value };
 }
